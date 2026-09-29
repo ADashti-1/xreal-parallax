@@ -1,5 +1,7 @@
 # XReal Parallax
 
+A huge update for this is in the works. 
+
 A spatial multi-monitor workspace for XReal One AR glasses. Turn your single USB-C display into up to 4 virtual monitors floating in 3D space around you — with stereoscopic depth, curved displays, and head tracking.
 
 ## How It Works
