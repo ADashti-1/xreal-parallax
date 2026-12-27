@@ -30,3 +30,20 @@ CLAUDE.md
 # Push manually with 'gh auth refresh -s workflow' if desired
 .github/workflows/
 
+
+# Security: secrets, keys, local DBs & personal docs
+*.env
+!.env.example
+*.env.local
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*.enc
+*.sqlite*
+*.db
+*.xlsx
+*.docx
+*credentials*.json
+*service-account*.json

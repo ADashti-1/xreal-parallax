@@ -1,0 +1,40 @@
+#!/usr/bin/env sh
+# Pre-commit secret & personal data guard (cross-platform: Windows Git Bash, macOS, Linux)
+# Enable with: git config core.hooksPath .githooks
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACM)"
+[ -z "$STAGED" ] && exit 0
+
+BLOCKED=0
+
+# 1. Block forbidden sensitive filenames
+for file in $STAGED; do
+  case "$file" in
+    .env|*/.env|.env.local|*/.env.local|swarm.yaml|*/swarm.yaml|*.pem|*.key|*.p12|*.jks|*.keystore|*.enc|*.db|*.sqlite|*.sqlite3|*.xlsx|*.docx|*credentials*.json|*service-account*.json)
+      case "$file" in
+        *.env.example) ;;
+        *)
+          echo "[SECURITY BLOCK] Forbidden sensitive file staged: $file"
+          BLOCKED=1
+          ;;
+      esac
+      ;;
+  esac
+done
+
+# 2. Scan staged added lines for API keys, tokens, private keys, or personal paths
+DIFF="$(git diff --cached -U0 --diff-filter=ACM | grep '^+' | grep -v '^+++' | grep -v 'secret-scan: ignore' || true)"
+if echo "$DIFF" | grep -qE 'AIzaSy[0-9A-Za-z_-]{25,}|sk-[A-Za-z0-9_-]{20,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|apify_api_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{15,}|xox[baprs]-[0-9A-Za-z-]{10,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY'; then
+  echo "[SECURITY BLOCK] Potential API key, token, or private key detected in staged changes!"
+  BLOCKED=1
+fi
+if echo "$DIFF" | grep -qE 'C:\\Users\\aryan|C:/Users/aryan'; then
+  echo "[SECURITY BLOCK] Hardcoded personal path (C:\\Users\\aryan) detected in staged changes!"
+  BLOCKED=1
+fi
+
+if [ "$BLOCKED" -ne 0 ]; then
+  echo "Commit aborted to prevent leaking secrets or personal data."
+  exit 1
+fi
+exit 0
