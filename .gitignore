@@ -27,3 +27,6 @@ CLAUDE.md
 ## direnv
 /.envrc
 /.direnv/
+# Push manually with 'gh auth refresh -s workflow' if desired
+.github/workflows/
+

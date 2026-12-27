@@ -24,3 +24,5 @@ pub trait ScreenCapture: Send {
 
 #[cfg(windows)]
 pub mod duplication;
+#[cfg(windows)]
+pub mod window_capture;

@@ -198,6 +198,30 @@ impl StereoRenderer {
         );
     }
 
+    /// Resize the panel's GPU texture if needed and upload new RGBA frame data.
+    pub fn update_panel_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resources: &mut PanelGpuResources,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if resources.resolution != (width, height) {
+            let (tex, view) = create_placeholder_texture(device, width, height);
+            resources.texture_bind_group =
+                self.render_pipeline.create_texture_bind_group(device, &view);
+            resources.texture = tex;
+            resources.texture_view = view;
+            resources.resolution = (width, height);
+        }
+        self.upload_frame(queue, resources, data, width, height);
+    }
+
     /// Render the scene from both eyes and compose into the SBS output.
     ///
     /// Returns command buffers to submit. The caller should then copy

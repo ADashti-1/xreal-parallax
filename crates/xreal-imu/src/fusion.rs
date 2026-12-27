@@ -14,6 +14,8 @@ pub struct SensorFusion {
     calibration: CalibrationState,
     /// Reference quaternion for "set zero".
     zero_ref: Quat,
+    /// Remaining samples before auto-zeroing once Madgwick settles.
+    auto_zero_remaining: u32,
     /// Last known time delta.
     _sample_dt: f64,
 }
@@ -31,13 +33,14 @@ impl SensorFusion {
         // The Madgwick filter needs a sample period. We estimate ~1000Hz from the sensor.
         let sample_dt = 1.0 / 1000.0;
         Self {
-            filter: Madgwick::new(sample_dt, beta as f64),
+            filter: Madgwick::new(sample_dt, (beta as f64).min(0.04)),
             gyro_bias: Vec3::ZERO,
             calibration: CalibrationState::Collecting {
                 samples: Vec::with_capacity(calibration_samples as usize),
                 target: calibration_samples as usize,
             },
             zero_ref: Quat::IDENTITY,
+            auto_zero_remaining: 30,
             _sample_dt: sample_dt,
         }
     }
@@ -62,19 +65,26 @@ impl SensorFusion {
                 None
             }
             CalibrationState::Calibrated => {
-                // Subtract gyro bias.
+                // Subtract gyro bias and apply stationary deadzone + slow thermal bias tracking.
                 let corrected_gyro = sample.gyro - self.gyro_bias;
+                const GYRO_DEADZONE: f32 = 0.006;
+                let effective_gyro = if corrected_gyro.length() < GYRO_DEADZONE {
+                    self.gyro_bias = self.gyro_bias * 0.998 + sample.gyro * 0.002;
+                    Vec3::ZERO
+                } else {
+                    corrected_gyro
+                };
 
-                // Convert to nalgebra vectors for ahrs crate.
+                // Map sensor frame (-Y up) -> Madgwick frame (+Z up) via +90 deg X rotation.
                 let gyro = Vector3::new(
-                    corrected_gyro.x as f64,
-                    corrected_gyro.y as f64,
-                    corrected_gyro.z as f64,
+                    effective_gyro.x as f64,
+                    effective_gyro.z as f64,
+                    -effective_gyro.y as f64,
                 );
                 let accel = Vector3::new(
                     sample.accel.x as f64,
-                    sample.accel.y as f64,
                     sample.accel.z as f64,
+                    -sample.accel.y as f64,
                 );
 
                 // Update Madgwick filter.
@@ -82,14 +92,15 @@ impl SensorFusion {
                     return None;
                 }
 
-                // Extract quaternion from filter.
-                let q = self.filter.quat;
-                let absolute = Quat::from_xyzw(
-                    q.coords[0] as f32,
-                    q.coords[1] as f32,
-                    q.coords[2] as f32,
-                    q.coords[3] as f32, // w component
-                );
+                if self.auto_zero_remaining > 0 {
+                    self.auto_zero_remaining -= 1;
+                    if self.auto_zero_remaining == 0 {
+                        self.set_zero();
+                    }
+                }
+
+                // Convert Madgwick Z-up quaternion back to Camera Y-up (-Z forward) frame.
+                let absolute = madgwick_to_camera_quat(&self.filter.quat);
 
                 // Apply zero reference: output orientation relative to "home".
                 let relative = self.zero_ref.conjugate() * absolute;
@@ -103,13 +114,7 @@ impl SensorFusion {
 
     /// Set current orientation as the zero reference.
     pub fn set_zero(&mut self) {
-        let q = self.filter.quat;
-        self.zero_ref = Quat::from_xyzw(
-            q.coords[0] as f32,
-            q.coords[1] as f32,
-            q.coords[2] as f32,
-            q.coords[3] as f32,
-        );
+        self.zero_ref = madgwick_to_camera_quat(&self.filter.quat);
         tracing::info!("Zero reference set");
     }
 
@@ -127,4 +132,13 @@ impl SensorFusion {
     pub fn is_calibrated(&self) -> bool {
         matches!(self.calibration, CalibrationState::Calibrated)
     }
+}
+
+fn madgwick_to_camera_quat(q: &nalgebra::UnitQuaternion<f64>) -> Quat {
+    Quat::from_xyzw(
+        q.coords[0] as f32,
+        q.coords[2] as f32,
+        -q.coords[1] as f32,
+        q.coords[3] as f32,
+    )
 }

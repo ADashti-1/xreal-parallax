@@ -112,6 +112,25 @@ impl ImuClient {
         }
     }
 
+    /// Connect to the XReal One IMU over TCP with automatic background reconnection.
+    pub fn connect_with_auto_reconnect(madgwick_beta: f32, calibration_samples: u32) -> Self {
+        let (orientation_tx, orientation_rx) = watch::channel(Orientation::default());
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+
+        let task = tokio::spawn(imu_auto_reconnect_loop(
+            orientation_tx,
+            command_rx,
+            madgwick_beta,
+            calibration_samples,
+        ));
+
+        Self {
+            orientation_rx,
+            command_tx,
+            _task: task,
+        }
+    }
+
     /// Get the latest fused orientation (non-blocking).
     pub fn orientation(&self) -> Orientation {
         *self.orientation_rx.borrow()
@@ -207,6 +226,9 @@ fn process_samples(
                     let _ = orientation_tx.send(orientation);
                 }
                 *sample_count += 1;
+                if *sample_count == 1 {
+                    tracing::info!(gyro = ?sample.gyro, accel = ?sample.accel, "First IMU sample parsed");
+                }
                 if *sample_count % 1000 == 0 {
                     tracing::debug!(samples = *sample_count, "IMU samples processed");
                 }
@@ -223,5 +245,79 @@ fn handle_command(cmd: ImuCommand, fusion: &mut SensorFusion) {
     match cmd {
         ImuCommand::SetZero => fusion.set_zero(),
         ImuCommand::Recalibrate(n) => fusion.recalibrate(n),
+    }
+}
+
+async fn imu_auto_reconnect_loop(
+    orientation_tx: watch::Sender<Orientation>,
+    mut command_rx: mpsc::UnboundedReceiver<ImuCommand>,
+    madgwick_beta: f32,
+    calibration_samples: u32,
+) {
+    let addr = format!("{}:{}", XREAL_ONE_ADDR.0, XREAL_ONE_ADDR.1);
+    let mut logged_waiting = false;
+
+    loop {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            TcpStream::connect(&addr),
+        )
+        .await
+        {
+            Ok(Ok(mut stream)) => {
+                logged_waiting = false;
+                tracing::info!(%addr, "Connected to XReal One IMU via TCP");
+                let mut parser = ProtocolParser::new();
+                let mut fusion = SensorFusion::new(madgwick_beta, calibration_samples);
+                let mut buf = [0u8; 4096];
+                let mut sample_count: u64 = 0;
+                let mut logged_first_bytes = false;
+
+                loop {
+                    tokio::select! {
+                        result = stream.read(&mut buf) => {
+                            match result {
+                                Ok(0) => {
+                                    tracing::warn!("IMU TCP connection closed; will reconnect");
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if !logged_first_bytes {
+                                        logged_first_bytes = true;
+                                        let preview_len = n.min(134);
+                                        let hex_preview: String = buf[..preview_len]
+                                            .iter()
+                                            .map(|b| format!("{b:02X}"))
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        tracing::info!(bytes = n, hex = %hex_preview, "First IMU TCP bytes received");
+                                    }
+                                    parser.push_data(&buf[..n]);
+                                    process_samples(&mut parser, &mut fusion, &orientation_tx, &mut sample_count);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(?e, "IMU TCP read error; will reconnect");
+                                    break;
+                                }
+                            }
+                        }
+                        Some(cmd) = command_rx.recv() => {
+                            handle_command(cmd, &mut fusion);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if !logged_waiting {
+                    logged_waiting = true;
+                    tracing::info!("Waiting for XReal One IMU on {addr}...");
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            Some(_cmd) = command_rx.recv() => {}
+        }
     }
 }

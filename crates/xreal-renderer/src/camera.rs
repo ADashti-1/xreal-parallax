@@ -21,7 +21,7 @@ impl Camera {
     pub fn new() -> Self {
         Self {
             orientation: Quat::IDENTITY,
-            fov_y_degrees: 46.0,
+            fov_y_degrees: 28.0,
             aspect_ratio: 1920.0 / 1080.0,
             near: 0.1,
             far: 100.0,

@@ -11,6 +11,8 @@ const FOOTER: [u8; 19] = [
 ];
 const SENSOR_MSG: [u8; 6] = [0x00, 0x40, 0x1f, 0x00, 0x00, 0x40];
 
+/// Expected XReal One IMU packet length in bytes.
+const PACKET_LEN: usize = 134;
 /// Bytes to skip after HEADER (session ID).
 const SESSION_ID_LEN: usize = 8;
 /// Bytes to skip at the start of the payload (timestamp + invariant + static).
@@ -50,58 +52,50 @@ impl ProtocolParser {
     /// Try to extract the next complete IMU sample from the buffer.
     /// Returns `None` if no complete packet is available yet.
     pub fn next_sample(&mut self) -> Option<Result<RawImuSample, ProtocolError>> {
-        // Scan for a complete HEADER...FOOTER frame and extract it.
-        let (message, message_end) = {
+        let (message, end) = {
             let buf = self.buffer.make_contiguous();
-
             let header_pos = find_pattern(buf, &HEADER)?;
-            let search_start = header_pos + HEADER.len();
-            if search_start >= buf.len() {
-                return None;
+            if header_pos > 0 {
+                // Drain leading partial bytes before the first HEADER.
+                self.buffer.drain(..header_pos);
+                let buf = self.buffer.make_contiguous();
+                let end = find_packet_end(buf)?;
+                (buf[..end].to_vec(), end)
+            } else {
+                let end = find_packet_end(buf)?;
+                (buf[..end].to_vec(), end)
             }
-            let footer_pos = find_pattern(&buf[search_start..], &FOOTER)?;
-            let footer_abs = search_start + footer_pos;
-            let end = footer_abs + FOOTER.len();
-
-            (buf[header_pos..end].to_vec(), end)
         };
 
-        // Advance buffer past this message.
-        self.buffer.drain(..message_end);
-
+        self.buffer.drain(..end);
         Some(parse_message(&message))
     }
 }
 
-/// Parse a complete message (HEADER to FOOTER inclusive) into an IMU sample.
+fn find_packet_end(buf: &[u8]) -> Option<usize> {
+    let search_start = HEADER.len();
+    if search_start >= buf.len() {
+        return None;
+    }
+    if let Some(next_hdr) = find_pattern(&buf[search_start..], &HEADER) {
+        return Some(search_start + next_hdr);
+    }
+    if buf.len() >= PACKET_LEN {
+        return Some(PACKET_LEN);
+    }
+    if let Some(footer_pos) = find_pattern(&buf[search_start..], &FOOTER) {
+        return Some(search_start + footer_pos + FOOTER.len());
+    }
+    None
+}
+
+/// Parse a complete message (starting at HEADER) into an IMU sample.
 fn parse_message(message: &[u8]) -> Result<RawImuSample, ProtocolError> {
-    // Strip framing:
-    //   Front: HEADER (6) + session_id (8) = 14 bytes
-    //   Back:  FOOTER (19) + tail (31) = 50 bytes
-    let front_strip = HEADER.len() + SESSION_ID_LEN;
-    let back_strip = FOOTER.len() + 31;
-
-    if message.len() < front_strip + back_strip {
+    if message.len() < 58 {
         return Err(ProtocolError::PacketTooShort);
     }
 
-    let payload = &message[front_strip..message.len() - back_strip];
-
-    // Validate sensor message marker at end of payload.
-    if payload.len() < SENSOR_MSG.len() || !payload.ends_with(&SENSOR_MSG) {
-        return Err(ProtocolError::NotSensorData);
-    }
-
-    // Extract IMU data region.
-    if payload.len() < DATA_START_OFFSET + DATA_END_OFFSET {
-        return Err(ProtocolError::PacketTooShort);
-    }
-
-    let imu_region = &payload[DATA_START_OFFSET..payload.len() - DATA_END_OFFSET];
-
-    if imu_region.len() < IMU_DATA_LEN {
-        return Err(ProtocolError::PacketTooShort);
-    }
+    let imu_region = &message[34..58];
 
     // Decode 6 little-endian f32 values.
     let f = |offset: usize| -> f32 {
@@ -109,13 +103,23 @@ fn parse_message(message: &[u8]) -> Result<RawImuSample, ProtocolError> {
         f32::from_le_bytes(bytes)
     };
 
-    // Layout: [gx, gy, gz, az, ay, ax]
+    // Layout: [gx, gy, gz, ax, ay, az]
     let gx = f(0);
     let gy = f(4);
     let gz = f(8);
-    let az = f(12);
+    let ax = f(12);
     let ay = f(16);
-    let ax = f(20);
+    let az = f(20);
+
+    let has_sensor_msg = message.len() >= 84 && message[78..84] == SENSOR_MSG;
+    let physics_ok = message.len() == PACKET_LEN
+        && [gx, gy, gz, ax, ay, az].iter().all(|v| v.is_finite())
+        && (0.3..30.0).contains(&Vec3::new(ax, ay, az).length())
+        && Vec3::new(gx, gy, gz).length() < 50.0;
+
+    if !has_sensor_msg && !physics_ok {
+        return Err(ProtocolError::NotSensorData);
+    }
 
     Ok(RawImuSample {
         gyro: Vec3::new(gx, gy, gz),
@@ -172,9 +176,9 @@ mod tests {
         assert!((sample.gyro.x - 1.0).abs() < 1e-6);
         assert!((sample.gyro.y - 2.0).abs() < 1e-6);
         assert!((sample.gyro.z - 3.0).abs() < 1e-6);
-        assert!((sample.accel.x - 6.0).abs() < 1e-6);
+        assert!((sample.accel.x - 4.0).abs() < 1e-6);
         assert!((sample.accel.y - 5.0).abs() < 1e-6);
-        assert!((sample.accel.z - 4.0).abs() < 1e-6);
+        assert!((sample.accel.z - 6.0).abs() < 1e-6);
 
         // No more packets.
         assert!(parser.next_sample().is_none());

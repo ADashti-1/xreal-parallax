@@ -40,7 +40,7 @@ impl Default for ImuConfig {
     fn default() -> Self {
         Self {
             madgwick_beta: 0.1,
-            calibration_samples: 500,
+            calibration_samples: 100,
         }
     }
 }
@@ -102,10 +102,10 @@ pub struct PanelConfig {
 impl PanelConfig {
     /// Generate a curved arc layout with `count` panels.
     pub fn curved_arc(count: u32) -> Vec<PanelConfig> {
-        let radius = 2.5_f32;
+        let radius = 2.0_f32;
         let total_arc = 120.0_f32.to_radians();
-        let panel_width = 1.2_f32;
-        let panel_height = panel_width / (16.0 / 9.0);
+        let panel_height = 0.85_f32;
+        let panel_width = panel_height * (16.0 / 9.0);
 
         (0..count)
             .map(|i| {
@@ -132,6 +132,55 @@ impl PanelConfig {
                     rotation,
                     scale: Vec2::new(panel_width, panel_height),
                     curvature: 0.15,
+                    curve_segments: 32,
+                }
+            })
+            .collect()
+    }
+
+    /// Generate a 120°-360° ring layout sized to each window's aspect ratio.
+    pub fn window_ring(
+        windows: &[(u32, u32)],
+        radius: f32,
+        panel_height: f32,
+        max_arc_degrees: f32,
+        full_360: bool,
+    ) -> Vec<PanelConfig> {
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        let count = windows.len();
+
+        windows
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| {
+                let aspect = (w.max(1) as f32 / h.max(1) as f32).clamp(0.5, 2.5);
+                let panel_width = panel_height * aspect;
+
+                let angle = if full_360 && count > 1 {
+                    (i as f32 / count as f32) * std::f32::consts::TAU
+                } else if count == 1 {
+                    0.0
+                } else {
+                    let step_deg = (max_arc_degrees / (count - 1) as f32).min(48.0);
+                    let total_deg = step_deg * (count - 1) as f32;
+                    (-total_deg / 2.0 + i as f32 * step_deg).to_radians()
+                };
+
+                let x = radius * angle.sin();
+                let z = -radius * angle.cos();
+                let position = Vec3::new(x, 0.0, z);
+                let look_dir = -position.normalize();
+                let rotation = Quat::from_rotation_arc(Vec3::Z, look_dir);
+
+                PanelConfig {
+                    id: i as u32,
+                    resolution: (w.max(1), h.max(1)),
+                    position,
+                    rotation,
+                    scale: Vec2::new(panel_width, panel_height),
+                    curvature: 0.12,
                     curve_segments: 32,
                 }
             })
